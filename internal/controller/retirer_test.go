@@ -12,6 +12,7 @@ import (
 	"github.com/team-redbull/herzi/internal/config"
 	"github.com/team-redbull/herzi/internal/kube"
 	"github.com/team-redbull/herzi/internal/pipeline"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -145,6 +146,29 @@ func guardedNode(name, pool string, replicas int64) *unstructured.Unstructured {
 	return u
 }
 
+func agentSelector(pool string, guarded bool) map[string]any {
+	s := map[string]any{"matchLabels": map[string]any{kube.LabelInfraEnv: pool}}
+	if guarded {
+		s["matchExpressions"] = []any{map[string]any{"key": kube.LabelClaimed, "operator": "DoesNotExist"}}
+	}
+	return s
+}
+
+func agentMachine(name, pool string, guarded bool, agentName string) *unstructured.Unstructured {
+	u := object(kube.AgentMachineGVK, "hcp", name)
+	u.Object["spec"] = map[string]any{"agentLabelSelector": agentSelector(pool, guarded)}
+	if agentName != "" {
+		u.Object["status"] = map[string]any{"agentRef": map[string]any{"name": agentName, "namespace": "inventory"}}
+	}
+	return u
+}
+
+func machineTemplate(name, pool string, guarded bool) *unstructured.Unstructured {
+	u := object(kube.AgentMachineTemplateGVK, "hcp", name)
+	u.Object["spec"] = map[string]any{"template": map[string]any{"spec": map[string]any{"agentLabelSelector": agentSelector(pool, guarded)}}}
+	return u
+}
+
 func TestRetirerLabelsEveryBoundAgent(t *testing.T) {
 	ignored := infra("ignored")
 	ignored.SetLabels(map[string]string{config.DefaultIgnoreLabel: ""})
@@ -191,8 +215,17 @@ func TestRetirerRemovesOnlyWhenSafe(t *testing.T) {
 		{name: "excluded pool still removes", cfg: func(c *config.Config) { c.Pools["p"] = config.PoolOverride{Exclude: new(true)} },
 			remove: true, state: pipeline.RetireRemoving},
 		{name: "unguarded nodepool", objects: []client.Object{node("legacy", "p", 1)}, state: pipeline.RetireBlocked},
+		{name: "guarded machines and templates allow removal", objects: []client.Object{
+			agentMachine("m-new", "p", true, ""), machineTemplate("workers-new", "p", true), agentMachine("m-busy", "p", false, "other")},
+			remove: true, state: pipeline.RetireRemoving},
+		{name: "a waiting AgentMachine cloned before the exclusion", objects: []client.Object{agentMachine("m-old", "p", false, "")},
+			state: pipeline.RetireBlocked},
+		{name: "a template HyperShift has not updated", objects: []client.Object{machineTemplate("workers-old", "p", false)},
+			state: pipeline.RetireBlocked},
 		{name: "no remove worker", prepare: func(f *retireFixture) { f.queues.result.Remove = 0 }, state: pipeline.RetireBlocked},
 		{name: "paused by config", cfg: func(c *config.Config) { c.Pools["p"] = config.PoolOverride{Paused: new(true)} }, state: pipeline.RetirePaused},
+		{name: "paused with no remove worker", cfg: func(c *config.Config) { c.Pools["p"] = config.PoolOverride{Paused: new(true)} },
+			prepare: func(f *retireFixture) { f.queues.result.Remove = 0 }, state: pipeline.RetirePaused},
 		{name: "describe failed", prepare: func(f *retireFixture) { f.runs.err = errors.New("temporal down") }, state: pipeline.RetireWaiting},
 		{name: "an uninstall still verifying the free Agent", prepare: func(f *retireFixture) {
 			f.runs.uninstalls = map[string]pipeline.RemoveRun{"srv-1": {Status: pipeline.StatusRunning}}
@@ -318,6 +351,71 @@ func TestRetirerOutcomes(t *testing.T) {
 		f.retire(t, "used")
 		require.Len(t, f.remover.requests, 2)
 	})
+	t.Run("the rejection backoff survives a restart", func(t *testing.T) {
+		f := setupRetire(t, liveRemoval(), infra("p"), guardedNode("workers", "p", 1), usedAgent("used", "p", "srv-1"))
+		f.remover.err = &pipeline.InstallError{Kind: pipeline.KindRejected, Class: pipeline.ErrRejected, HTTP: 422, Detail: "bad"}
+		f.retire(t, "used")
+		u := kube.NewUnstructured(kube.AgentGVK)
+		require.NoError(t, f.c.Get(context.Background(), types.NamespacedName{Namespace: "inventory", Name: "used"}, u))
+		require.Equal(t, f.now.Add(liveRemoval().RemoveRetryAfter).Format(time.RFC3339), u.GetAnnotations()[kube.AnnotationRemoveRejectedUntil])
+
+		restarted, err := f.r.NewRetirer(RetireOptions{Runs: f.runs, Remover: f.remover})
+		require.NoError(t, err)
+		f.remover.err = nil
+		_, err = restarted.Reconcile(context.Background(), ctrl.Request{Namespace: "inventory", Name: "used"})
+		require.NoError(t, err)
+		require.Len(t, f.remover.requests, 1, "a new process still honours the stored backoff")
+	})
+	t.Run("an unreadable stored backoff blocks", func(t *testing.T) {
+		used := usedAgent("used", "p", "srv-1")
+		used.SetAnnotations(map[string]string{kube.AnnotationRemoveRejectedUntil: "soon"})
+		f := setupRetire(t, liveRemoval(), infra("p"), guardedNode("workers", "p", 1), used)
+		f.retire(t, "used")
+		require.Empty(t, f.remover.requests)
+		require.Equal(t, 1.0, metric(t, f.reg, "herzi_retiring_agents", map[string]string{"state": pipeline.RetireBlocked}))
+	})
+}
+
+func TestRetirerDryRunIsCheap(t *testing.T) {
+	cfg := testConfig() // dryRunRemove defaults to true
+	objects := make([]client.Object, 0, 22)
+	objects = append(objects, infra("p"), guardedNode("workers", "p", 1))
+	for i := range 20 {
+		objects = append(objects, usedAgent(fmt.Sprint("used-", i), "p", fmt.Sprint("srv-", i)))
+	}
+	f := setupRetire(t, cfg, objects...)
+	f.r.Reader = nil // dry run never reads the API server directly
+	for range 3 {
+		f.retire(t, "used-0")
+	}
+	require.Equal(t, 3, f.runs.describes, "only the Agent's own run, never the hub-wide open count")
+	require.Empty(t, f.remover.requests)
+	require.Equal(t, 1.0, metric(t, f.reg, "herzi_removals_total", map[string]string{"result": "dry_run"}),
+		"counted once when the Agent enters dry run, not per evaluation")
+	require.Equal(t, 1.0, metric(t, f.reg, "herzi_retiring_agents", map[string]string{"state": pipeline.RetireDryRun}))
+}
+
+func TestRetirerCountsOpenRemovalsOncePerInterval(t *testing.T) {
+	cfg := liveRemoval()
+	cfg.MaxOpenRemovals = 2
+	deleting := usedAgent("deleting", "p", "srv-d")
+	deleting.SetFinalizers([]string{"example.com/hold"})
+	deleting.SetDeletionTimestamp(&metav1.Time{Time: time.Date(2026, 10, 26, 9, 0, 0, 0, time.UTC)})
+	f := setupRetire(t, cfg, infra("p"), guardedNode("workers", "p", 1), deleting,
+		usedAgent("a", "p", "srv-a"), usedAgent("b", "p", "srv-b"), usedAgent("c", "p", "srv-c"))
+	f.runs.set("srv-d", pipeline.RemoveRun{Status: pipeline.StatusRunning})
+
+	f.retire(t, "a")
+	require.Len(t, f.remover.requests, 1, "the run deleting its Agent counts: 1 open, 1 free slot")
+	before := f.runs.describes
+	f.retire(t, "b")
+	require.Len(t, f.remover.requests, 1, "the request just sent counts without a recount")
+	require.Equal(t, before+1, f.runs.describes, "only b's own run is described within the interval")
+
+	f.runs.set("srv-d", pipeline.RemoveRun{Status: pipeline.StatusCompleted, Closed: f.now})
+	f.now = f.now.Add(cfg.Interval)
+	f.retire(t, "c")
+	require.Len(t, f.remover.requests, 2, "the recount after an interval sees the finished run")
 }
 
 func TestRetirerCapHoldsUnderConcurrency(t *testing.T) {

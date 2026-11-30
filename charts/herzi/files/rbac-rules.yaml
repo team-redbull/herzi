@@ -10,6 +10,15 @@
   - patch
   - watch
 - apiGroups:
+  - capi-provider.agent-install.openshift.io
+  resources:
+  - agentmachines
+  - agentmachinetemplates
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
   - hypershift.openshift.io
   resources:
   - nodepools

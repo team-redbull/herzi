@@ -375,8 +375,10 @@ func TestRemoveURLDefaultsBesideTheInstallRoute(t *testing.T) {
 	for install, want := range map[string]string{
 		"https://w.example/workflows/server-lifecycle/add-server-to-mce": "https://w.example/workflows/server-lifecycle/remove-server-from-mce",
 		"https://w.example/add-server-to-mce?token=secret#x":             "https://w.example/remove-server-from-mce",
-		"http://w.example:8080":           "http://w.example:8080/remove-server-from-mce",
-		"https://user:pass@w.example/a/b": "https://w.example/a/remove-server-from-mce",
+		"http://w.example:8080":                                           "http://w.example:8080/remove-server-from-mce",
+		"https://user:pass@w.example/a/b":                                 "https://w.example/a/remove-server-from-mce",
+		"https://w.example/workflows/server-lifecycle/add-server-to-mce/": "https://w.example/workflows/server-lifecycle/remove-server-from-mce",
+		"http://w.example:8080/":                                          "http://w.example:8080/remove-server-from-mce",
 	} {
 		c, err := config.Load([]byte(strings.Replace(minimal, "https://workflows.example.com/install", install, 1)))
 		if err != nil {

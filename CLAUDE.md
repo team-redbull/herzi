@@ -103,10 +103,12 @@ Unit tests with the fake client passing does not mean envtest passes: run the en
   starts in dry run. Going live is an explicit `dryRunGrow: false` per pool, one pool at a time. `dryRunRemove` works the same way for
   removals (`Would remove`), also default `true`.
 - The retirer labels a bound Agent whatever pause, ignore or dry run say (a missed label cannot be repaired). It removes a released one only
-  when every gate holds: no `agentMachineRef`, a `agent-install.openshift.io/bmh` server name (never guessed), no Agent-platform NodePool
-  selector that still matches it, remove/activity/segment pollers, pool not paused, no open `uninstall-server-from-hc` run for the
-  server (it waits for this Agent to become a free one), no open remove run and `removeRetryAfter` passed since
-  the last one, fewer than `maxOpenRemovals` open, and the same answer on an uncached read of the Agent.
+  when every gate holds: no `agentMachineRef`, a `agent-install.openshift.io/bmh` server name (never guessed), no selector that still
+  matches it on an Agent-platform NodePool, an AgentMachineTemplate or an AgentMachine with no `agentRef` (CAPI picks with the
+  AgentMachine's copy, which can lag the NodePool), pool not paused, remove/activity/segment pollers, no stored rejection
+  (`herzi.redbull.io/remove-rejected-until`) in force, no open `uninstall-server-from-hc` run for the server (it waits for this Agent to
+  become a free one), no open remove run and `removeRetryAfter` passed since the last one, fewer than `maxOpenRemovals` open, and the
+  same answer on an uncached read of the Agent. Dry run stops before the open count and the uncached read.
 
 ## Working with Codex agents
 

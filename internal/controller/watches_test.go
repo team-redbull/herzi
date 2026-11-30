@@ -58,12 +58,13 @@ func TestPredicates(t *testing.T) {
 }
 func TestCacheOptions(t *testing.T) {
 	opts := CacheOptions("inventory")
-	require.Len(t, opts.ByObject, 3)
+	require.Len(t, opts.ByObject, 5)
 	for obj, by := range opts.ByObject {
 		require.Nil(t, by.Label)
 		require.NotNil(t, by.Transform)
 		ns := "inventory"
-		if obj.GetObjectKind().GroupVersionKind() == kube.NodePoolGVK {
+		switch obj.GetObjectKind().GroupVersionKind() {
+		case kube.NodePoolGVK, kube.AgentMachineGVK, kube.AgentMachineTemplateGVK:
 			ns = cache.AllNamespaces
 		}
 		require.Equal(t, map[string]cache.Config{ns: {}}, by.Namespaces)

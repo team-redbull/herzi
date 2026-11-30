@@ -223,15 +223,29 @@ A NodePool scales down; CAPI deletes the AgentMachine and unbinds its Agent.
        then the Agent → the retirer forgets it
 ```
 
-Every NodePool carries `matchExpressions: [{key: redbull.io/claimed, operator: DoesNotExist}]`, so no NodePool
-can claim the labelled Agent while it waits. A run that fails or completes with nothing found is retried after
+Every NodePool carries `matchExpressions: [{key: redbull.io/claimed, operator: DoesNotExist}]`, and the retirer also
+checks the AgentMachineTemplates and waiting AgentMachines that carry copies of it (case 17), so nothing can claim the
+labelled Agent while it waits. A run that fails or completes with nothing found is retried after
 `removeRetryAfter`. The server leaves this MCE only; server-scan may later hand it to an install as a fresh Agent.
 
-### 17. A NodePool lacks the exclusion
-A released labelled Agent still matches some Agent-platform NodePool's selector (for example an old NodePool without
-the expression, or one with no selector at all). CAPI could claim it, so removal waits (`blocked`, reason "unguarded
-nodepool", the NodePool named in the log) and `HerziRetireBlocked` fires after 30 minutes. Adding the expression or
-deleting the NodePool re-evaluates every retiring Agent at once.
+### 17. A selector lacks the exclusion
+CAPI does not pick with the NodePool's selector. HyperShift copies it into an AgentMachineTemplate, and the MachineSet
+copies the template into each AgentMachine when it creates it; `findAgent` uses the AgentMachine's own copy while its
+`status.agentRef` is empty. A copy can lag the NodePool: HyperShift has not reconciled the change yet, the NodePool is
+paused, or an AgentMachine created before the change is still waiting for an Agent.
+
+```
+10:00  NodePool scales up with no free Agent; AgentMachine m-5 is cloned with the old selector and waits
+10:05  the exclusion is added to the NodePool; m-5 keeps its copy
+10:10  a claimed Agent is released; the NodePool alone looks guarded
+       → m-5 matches it: blocked "unguarded selector" (object AgentMachine <ns>/m-5); nothing is removed
+10:20  m-5 binds another Agent or is deleted → the retirer is re-queued and removes the server
+```
+
+So a released labelled Agent waits (`blocked`, reason "unguarded selector", the object named in the log) while any
+Agent-platform NodePool, any AgentMachineTemplate, or any AgentMachine without an `agentRef` (not deleting) still matches
+it, including one with no selector at all. `HerziRetireBlocked` fires after 30 minutes. A change to any of them
+re-evaluates every retiring Agent at once.
 
 ---
 
@@ -550,8 +564,9 @@ than the previous attempt, on both the initial decision and the uncached Kuberne
 
 ## The retirer
 
-A second controller in the same manager, keyed by Agent (`For(Agent)` in `agentNamespace`; NodePool and InfraEnv
-changes enqueue every retiring Agent). It covers every Agent in the namespace, including ignored, excluded and stray ones.
+A second controller in the same manager, keyed by Agent (`For(Agent)` in `agentNamespace`; NodePool, AgentMachine,
+AgentMachineTemplate and InfraEnv changes enqueue every retiring Agent). It covers every Agent in the namespace,
+including ignored, excluded and stray ones.
 The decision is pure (`pipeline.Retirement`, `pipeline.DecideRemove`); the controller only gathers and executes.
 
 ```go
@@ -563,10 +578,14 @@ case RetireCandidate:  // labelled, unbound, not deleting
     d := DecideRemove(observe(agent))   // fail closed, first failing gate wins:
     //   agentMachineRef present            blocked  "held by an AgentMachine"
     //   no agent-install.openshift.io/bmh  blocked  "no bmh label"     (never guess a server name)
-    //   InfraEnv or NodePools unreadable   blocked
-    //   an Agent-platform NodePool selector still matches the Agent (CAPI could claim it): blocked "unguarded nodepool"
-    //   no pollers on remove workflow, activity or segment queue: blocked "no workers"
+    //   InfraEnv, NodePools, AgentMachines or templates unreadable: blocked
+    //   a selector still matches the Agent (CAPI could claim it): blocked "unguarded selector"; checked on every
+    //   Agent-platform NodePool, every AgentMachineTemplate, and every AgentMachine with no agentRef (not deleting)
+    //   an invalid selector on any of them: blocked "invalid selector"
     //   pool paused (config or annotation) paused
+    //   no pollers on remove workflow, activity or segment queue: blocked "no workers"
+    //   before the Agent's herzi.redbull.io/remove-rejected-until: blocked "rejected by the API"
+    //   (unparseable value: blocked "unreadable rejection time")
     //   Describe of either id below failed: waiting
     //   uninstall-server-from-hc-<server> Running: waiting "uninstall running" (it polls this Agent until it is a
     //   clean free one; removing it first fails that run)
@@ -574,16 +593,21 @@ case RetireCandidate:  // labelled, unbound, not deleting
     //   closed less than removeRetryAfter ago: waiting "retry backoff"
     //   Running remove runs >= maxOpenRemovals: waiting "removal cap"
     if d.Server != "" {
-        // under one hub-wide lock: recount open runs, re-read the Agent UNCACHED, decide again;
-        // only an identical answer proceeds
-        if dryRunRemove { log "Would remove" } else { POST; Invalidate(server) }
+        if dryRunRemove { log "Would remove"; return }   // no open count, no uncached read
+        // under one hub-wide lock: take the open count (recounted at most once per interval, raised by every
+        // request sent since), re-read the Agent UNCACHED, decide again; only an identical answer proceeds
+        POST; Invalidate(server)
     }
 }
 ```
 
+The open count is the Running remove runs of every released claimed Agent, including one the run is already deleting;
+a run whose Agent is gone no longer counts. Between recounts a finished run still counts, which only slows removals.
+
 No pre-POST marker is needed: the workflow id is fixed per server, so a duplicate is a 409 and a re-run after completion
-finds nothing. 202 is started, 409 already running, another 4xx rejected (blocked for `removeRetryAfter`), anything else
-ambiguous (the next Describe decides). The workflow itself refuses a bound Agent, but not one still held by an
+finds nothing. 202 is started, 409 already running, another 4xx rejected, anything else ambiguous (the next Describe
+decides). A rejection writes `herzi.redbull.io/remove-rejected-until` (now + `removeRetryAfter`) on the Agent, so a
+restart or a new leader does not repeat the request; if that write fails the time is kept in memory. The workflow itself refuses a bound Agent, but not one still held by an
 AgentMachine; herzi checks that. `herzi_retiring_agents{state}` and `herzi_oldest_retiring_seconds` report the result.
 
 ## Config
@@ -602,7 +626,7 @@ maxSlots: 100                       # must equal the route's slot range
 ambiguousWait: 5m                   # block after an unclear POST: protects against an API problem on this hub
 stuckAfter: 2h                      # an open run older than this => alert only
 ignoreLabel: herzi.redbull.io/ignore # an InfraEnv with this label key (any value) is left out of supply and growth, and so are its NodePools; live reload
-removeURL: ""                       # empty: installURL with its last segment replaced by remove-server-from-mce; startup-bound
+removeURL: ""                       # empty: installURL with its last segment (ignoring a trailing /) replaced by remove-server-from-mce; startup-bound
 removeWorkflowQueue: remove-server-from-mce-workflow
 maxOpenRemovals: 10                 # hub-wide cap on running remove runs; live reload
 removeRetryAfter: 30m               # wait after a closed remove run before asking again; >= interval; live reload
@@ -685,7 +709,8 @@ The decision uses signed need; `herzi_pool_need` reports `max(0, need)`.
 | Proof must have STARTED after the last capacity failure | doomed bursts after a partial order |
 | Free machines (claimable, settling) are never dropped from supply while rebooting, unless they carry `redbull.io/claimed` | over-order after a scale-down |
 | A bound Agent is labelled whatever pause, ignore or dry run say; a labelled Agent is never supply | a used server returning to the pool |
-| Removal needs a bmh server name, no `agentMachineRef`, no NodePool selector matching the Agent, an uncached re-read with the same answer | removing a server in use, or the wrong server |
+| Removal needs a bmh server name, no `agentMachineRef`, no NodePool, AgentMachineTemplate or waiting AgentMachine selector matching the Agent, an uncached re-read with the same answer | removing a server in use, or the wrong server |
+| A rejected removal is stored on the Agent and not repeated before `removeRetryAfter`, across restarts | a broken request resent every interval |
 | At most `maxOpenRemovals` remove runs open; one request per server while a run is open | removal storms after a cluster deletion |
 | An Agent with a stale `agentMachineRef` is settling, not invisible | runaway ordering |
 | At/above target always Holds, regardless of supply composition or failure evidence | no unnecessary additions or probes |
@@ -833,14 +858,20 @@ with no other supply needs 1. More supply never increases the order count.
 - A bind and a release that both happen while herzi is down are never labelled; that server returns to the pool.
 - Agents released before the retirer was deployed carry no label and stay in the pool.
 - `upgradeType: Replace` NodePools retire their whole fleet on every upgrade, which then needs as many fresh installs.
-- The open-removal cap undercounts remove runs in their last phases, after the Agent is already deleted.
+- The open-removal cap undercounts remove runs in their last phases, after the Agent is already deleted, and runs other
+  callers start between two recounts (at most one `interval` apart).
 - server-scan may hand a removed server to a later install on this or another MCE, as a fresh unlabelled Agent.
+- An AgentMachineTemplate that HyperShift leaves behind without the exclusion blocks every removal it matches until it
+  is deleted; the block names it.
 
 ## F. To verify on a real hub
 - The exact Agent label key and the Agent state strings.
 - That the controller's Temporal credentials can call `DescribeTaskQueue`; the not-found error on your server version.
 - The Temporal namespace retention and rate limit.
 - Whether any NodePool still uses `Replace`, and its surge.
+- Whether adding the `redbull.io/claimed` exclusion to an existing NodePool creates a new AgentMachineTemplate and,
+  on `upgradeType: Replace`, replaces its nodes; and whether an AgentMachine waiting before the change keeps the old
+  selector. Test on one non-production NodePool before the rollout.
 - Segment worker and install workflow queue names.
 
 ## G. Decision log
@@ -864,7 +895,7 @@ with no other supply needs 1. More supply never increases the order count.
 | Capacity policy | add-only; at or above target Holds; lowering demand or buffer only stops additions |
 | Used servers | retired: labelled `redbull.io/claimed` on bind, removed from the MCE once released; off this MCE only, server-scan may reuse the hardware |
 | Retirement scope | every Agent in `agentNamespace`; ignore and exclude govern supply and growth only; pause stops removal, not labelling |
-| Retirement guard | every NodePool carries `redbull.io/claimed DoesNotExist`; a NodePool selector that still matches blocks removal |
+| Retirement guard | every NodePool carries `redbull.io/claimed DoesNotExist`; a NodePool, AgentMachineTemplate or waiting AgentMachine selector that still matches blocks removal |
 
 ## H. Backlog
 - **Idempotency key (or "ensure N open") on the install route:** removes the residual race.

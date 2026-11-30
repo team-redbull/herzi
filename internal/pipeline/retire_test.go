@@ -59,6 +59,11 @@ func TestDecideRemoveGates(t *testing.T) {
 	aws := kube.NodePool{Name: "aws", PlatformType: "AWS"}
 	invalid := guardedNodePool()
 	invalid.Selector.Expressions = append(invalid.Selector.Expressions, kube.Requirement{Key: "k", Operator: "In"})
+	oldSelector := kube.Selector{MatchLabels: map[string]string{kube.LabelInfraEnv: "a"}}
+	staleMachine := kube.AgentMachine{Kind: "AgentMachine", Namespace: "hcp", Name: "m-1", Selector: oldSelector}
+	staleTemplate := kube.AgentMachine{Kind: "AgentMachineTemplate", Namespace: "hcp", Name: "np-old", Selector: oldSelector}
+	guardedMachine := staleMachine
+	guardedMachine.Selector = guardedNodePool().Selector
 	for _, tt := range []struct {
 		name   string
 		change func(*RemoveInput)
@@ -77,14 +82,36 @@ func TestDecideRemoveGates(t *testing.T) {
 		{name: "empty bmh label", change: func(in *RemoveInput) { in.Agent.Labels[kube.LabelBMH] = "" }, state: RetireBlocked, reason: WaitNoServer},
 		{name: "pool unknown", change: func(in *RemoveInput) { in.PoolErr = errors.New("x") }, state: RetireBlocked, reason: WaitPoolUnknown},
 		{name: "nodepools unknown", change: func(in *RemoveInput) { in.NodePoolsErr = errors.New("x") }, state: RetireBlocked, reason: WaitNodePools},
-		{name: "invalid selector", change: func(in *RemoveInput) { in.NodePools = []kube.NodePool{invalid} }, state: RetireBlocked, reason: WaitNodePools},
-		{name: "unguarded nodepool", change: func(in *RemoveInput) { in.NodePools = append(in.NodePools, unguarded) }, state: RetireBlocked, reason: WaitUnguarded, object: "tenant/np"},
-		{name: "a selector-less nodepool claims everything", change: func(in *RemoveInput) { in.NodePools = []kube.NodePool{noSelector} }, state: RetireBlocked, reason: WaitUnguarded, object: "tenant/any"},
+		{name: "invalid selector", change: func(in *RemoveInput) { in.NodePools = []kube.NodePool{invalid} }, state: RetireBlocked, reason: WaitSelector, object: "NodePool /np"},
+		{name: "unguarded nodepool", change: func(in *RemoveInput) { in.NodePools = append(in.NodePools, unguarded) }, state: RetireBlocked, reason: WaitUnguarded, object: "NodePool tenant/np"},
+		{name: "a selector-less nodepool claims everything", change: func(in *RemoveInput) { in.NodePools = []kube.NodePool{noSelector} }, state: RetireBlocked, reason: WaitUnguarded, object: "NodePool tenant/any"},
 		{name: "a paused nodepool can resume and claim", change: func(in *RemoveInput) {
 			np := unguarded
 			np.Paused = true
 			in.NodePools = []kube.NodePool{np}
-		}, state: RetireBlocked, reason: WaitUnguarded, object: "tenant/np"},
+		}, state: RetireBlocked, reason: WaitUnguarded, object: "NodePool tenant/np"},
+		{name: "agentmachines unknown", change: func(in *RemoveInput) { in.MachinesErr = errors.New("x") }, state: RetireBlocked, reason: WaitMachines},
+		{name: "a waiting AgentMachine with the old selector claims", change: func(in *RemoveInput) { in.Machines = []kube.AgentMachine{guardedMachine, staleMachine} },
+			state: RetireBlocked, reason: WaitUnguarded, object: "AgentMachine hcp/m-1"},
+		{name: "a template HyperShift has not updated claims", change: func(in *RemoveInput) { in.Machines = []kube.AgentMachine{staleTemplate} },
+			state: RetireBlocked, reason: WaitUnguarded, object: "AgentMachineTemplate hcp/np-old"},
+		{name: "a selector-less AgentMachine claims everything", change: func(in *RemoveInput) {
+			in.Machines = []kube.AgentMachine{{Kind: "AgentMachine", Namespace: "hcp", Name: "bare"}}
+		}, state: RetireBlocked, reason: WaitUnguarded, object: "AgentMachine hcp/bare"},
+		{name: "an invalid AgentMachine selector blocks", change: func(in *RemoveInput) {
+			m := staleMachine
+			m.Selector.Expressions = []kube.Requirement{{Key: "k", Operator: "In"}}
+			in.Machines = []kube.AgentMachine{m}
+		}, state: RetireBlocked, reason: WaitSelector, object: "AgentMachine hcp/m-1"},
+		{name: "a bound or deleting AgentMachine no longer picks", change: func(in *RemoveInput) {
+			bound, deleting := staleMachine, staleMachine
+			bound.HasAgent, deleting.Deleting = true, true
+			in.Machines = []kube.AgentMachine{guardedMachine, bound, deleting}
+		}, state: RetireRemoving},
+		{name: "paused wins over missing workers", change: func(in *RemoveInput) { in.Paused = true; in.Pollers.Remove = 0 }, state: RetirePaused, reason: WaitPaused},
+		{name: "a rejected request waits", change: func(in *RemoveInput) { in.RejectedUntil = clockTime().Add(time.Second) }, state: RetireBlocked, reason: WaitRejected},
+		{name: "after the rejection backoff", change: func(in *RemoveInput) { in.RejectedUntil = clockTime() }, state: RetireRemoving},
+		{name: "an unreadable rejection time blocks", change: func(in *RemoveInput) { in.RejectedErr = errors.New("x") }, state: RetireBlocked, reason: WaitRejectedBad},
 		{name: "poller error", change: func(in *RemoveInput) { in.Pollers.Err = errors.New("x") }, state: RetireBlocked, reason: WaitNoWorkers},
 		{name: "no remove worker", change: func(in *RemoveInput) { in.Pollers.Remove = 0 }, state: RetireBlocked, reason: WaitNoWorkers},
 		{name: "no activity worker", change: func(in *RemoveInput) { in.Pollers.Activity = 0 }, state: RetireBlocked, reason: WaitNoWorkers},

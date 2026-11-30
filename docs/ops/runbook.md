@@ -273,11 +273,17 @@ kubectl -n inventory get agents.agent-install.openshift.io -l redbull.io/claimed
 
 By `reason`:
 
-- `unguarded nodepool`: the named NodePool's `agentLabelSelector` still matches the Agent, so CAPI could claim it. Add `{key: redbull.io/claimed, operator: DoesNotExist}` to its `matchExpressions` (try a non-production NodePool first; on `upgradeType: Replace` a selector change may roll its nodes), or delete the NodePool if it is unused.
+- `unguarded selector`: the `object` in the log still matches the Agent, so CAPI could claim it.
+  - `NodePool <ns>/<name>`: add `{key: redbull.io/claimed, operator: DoesNotExist}` to its `agentLabelSelector.matchExpressions` (try a non-production NodePool first; on `upgradeType: Replace` a selector change may roll its nodes), or delete the NodePool if it is unused.
+  - `AgentMachineTemplate <ns>/<name>`: HyperShift has not copied the NodePool's new selector yet. Check that the owning NodePool has the expression and is not paused (`spec.pausedUntil`); a template no MachineSet references any more can be deleted.
+  - `AgentMachine <ns>/<name>`: it was created before the expression was added and is still waiting for an Agent with the old selector. It clears on its own once it binds another Agent or is deleted; scaling the NodePool down by that machine also clears it. Do not remove the Agent by hand meanwhile.
+- `invalid selector`: the named object's `agentLabelSelector` cannot be evaluated, so it could match anything. Fix the selector.
+- `agentmachines unknown`: AgentMachines or AgentMachineTemplates could not be listed or parsed; check the herzi ClusterRole (`capi-provider.agent-install.openshift.io` get/list/watch) and the object in the log.
 - `no bmh label`: herzi will not guess a server name. Find the server from the Agent's BareMetalHost or inventory and run remove-server-from-mce for it by hand through the workflows UI or API; never use the Agent name, which is a UUID.
 - `held by an AgentMachine`: CAPI has not finished releasing it. Check the AgentMachine named by the `agentMachineRef` label; remove a stale label only after confirming HyperShift released the machine.
 - `no workers`: the remove workflow, activity or segment queue has no pollers; see [HerziQueueHasNoPollers](#no-pollers).
-- `rejected by the API`: the route refused the request (HTTP 4xx); the log carries the response body. herzi retries after `removeRetryAfter`.
+- `rejected by the API`: the route refused the request (HTTP 4xx); the log carries the response body. herzi stores the retry time in the Agent's `herzi.redbull.io/remove-rejected-until` annotation and retries after it, also across restarts. Delete the annotation to retry sooner once the cause is fixed.
+- `unreadable rejection time`: that annotation is not an RFC 3339 time; delete it.
 - `pool unknown` or `nodepools unknown`: an InfraEnv or NodePool could not be read or parsed; check RBAC and the object named in the log.
 
 <a id="retirement-slow"></a>

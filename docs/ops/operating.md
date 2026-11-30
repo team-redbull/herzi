@@ -364,8 +364,9 @@ the same pod, keyed per Agent, covering every Agent in `agentNamespace`, ignored
 2. treats a released labelled Agent as `retiring`: it is never claimable, settling or stuck, so the pool orders fresh
    machines instead;
 3. asks `remove-server-from-mce` (`{server_name: <agent-install.openshift.io/bmh label>, mce_cluster, namespace}`) once
-   every gate holds: no `agentMachineRef`, a bmh label, no Agent-platform NodePool selector still matching the Agent,
-   pollers on the remove workflow, activity and segment queues, pool not paused, no open `uninstall-server-from-hc`
+   every gate holds: no `agentMachineRef`, a bmh label, no Agent-platform NodePool, AgentMachineTemplate or waiting
+   AgentMachine selector still matching the Agent, pool not paused, pollers on the remove workflow, activity and segment
+   queues, no stored rejection (`herzi.redbull.io/remove-rejected-until`) still in force, no open `uninstall-server-from-hc`
    run for the server (it waits for the Agent to become a clean free one first), no open remove run and
    `removeRetryAfter` since the last one, fewer than `maxOpenRemovals` open, and the same answer on an uncached read.
 
@@ -390,17 +391,30 @@ spec:
 ```
 
 This is the only expression herzi accepts next to the InfraEnv label; any other still blocks the pool (`selector`).
-A NodePool whose selector still matches a retiring Agent blocks its removal (`blocked`, reason `unguarded nodepool`).
+CAPI picks with the AgentMachine's copy of the selector, not the NodePool's: HyperShift copies the NodePool selector
+into an AgentMachineTemplate, and each AgentMachine keeps the copy it was created with. So a NodePool, an
+AgentMachineTemplate, or an AgentMachine still waiting for an Agent whose selector matches a retiring Agent blocks its
+removal (`blocked`, reason `unguarded selector`, the object named in the log). herzi reads AgentMachines and
+AgentMachineTemplates in every namespace (read-only).
 
 **Roll out in this order:**
 
-1. Deploy. Every bound Agent is labelled on the first pass (no opt-out); retiring Agents leave supply at once, so
-   pools may order replacements (still gated by `dryRunGrow`).
-2. Add the expression to the NodePools. Try one non-production NodePool first: a changed `agentLabelSelector` may
-   change its AgentMachineTemplate, and on `upgradeType: Replace` that could roll every node. Then check that
-   `herzi_retiring_agents{state="blocked"}` falls to 0.
-3. Read the `Would remove a used server from the MCE` lines: the server is the bmh label, never a bound Agent.
-4. Set `dryRunRemove: false` for one pool, then the rest (or under `defaults`, which also covers Agents with no pool).
+1. Test on one non-production NodePool: add the expression and record whether the AgentMachineTemplate name changes and
+   whether nodes are replaced (`upgradeType: Replace` may roll every node). Doing this before herzi labels anything means
+   the servers such a roll releases go back to the pool as before instead of being retired.
+2. Add the expression to every NodePool (day1 chart), one at a time. Check that no AgentMachineTemplate, and no
+   AgentMachine without `status.agentRef`, still lacks it:
+   `oc get agentmachinetemplates,agentmachines -A -o yaml | grep -c 'redbull.io/claimed'` against the object count.
+3. Deploy herzi. Every bound Agent is labelled on the first pass (no opt-out). Retiring Agents leave supply at once; with
+   the expression already in place they really cannot be claimed, so pools that already have `dryRunGrow: false` order
+   replacements for them, which is the intended behaviour.
+4. Read the `Would remove a used server from the MCE` lines: the server is the bmh label, never a bound Agent. Check
+   that `herzi_retiring_agents{state="blocked"}` is 0.
+5. Set `dryRunRemove: false` for one pool, then the rest (or under `defaults`, which also covers Agents with no pool).
+
+Labelling has no switch on purpose: a bind and release while the label is missing return a used server to the pool
+for good. Ignored and excluded InfraEnvs are left out of supply and growth only; their Agents are still labelled and
+retired. To keep herzi from removing servers of one pool, set `paused: true` for it (labelling continues).
 
 Agents released before the first deploy carry no label and stay in the pool. Every `upgradeType: Replace` upgrade
 retires the whole NodePool's previous machines.

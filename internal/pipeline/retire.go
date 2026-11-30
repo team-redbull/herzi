@@ -47,7 +47,9 @@ const (
 	WaitNoServer    = "no bmh label"
 	WaitPoolUnknown = "pool unknown"
 	WaitNodePools   = "nodepools unknown"
-	WaitUnguarded   = "unguarded nodepool"
+	WaitMachines    = "agentmachines unknown"
+	WaitUnguarded   = "unguarded selector"
+	WaitSelector    = "invalid selector"
 	WaitNoWorkers   = "no workers"
 	WaitPaused      = "pool paused"
 	WaitDescribe    = "describe failed"
@@ -57,6 +59,7 @@ const (
 	WaitCap         = "removal cap"
 	WaitRecheck     = "recheck failed"
 	WaitRejected    = "rejected by the API"
+	WaitRejectedBad = "unreadable rejection time"
 	WaitDryRun      = "dry run"
 )
 
@@ -68,21 +71,25 @@ type RemoveRun struct {
 }
 
 type RemoveInput struct {
-	Agent        kube.Agent
-	NodePools    []kube.NodePool // every NodePool on the hub
-	NodePoolsErr error
-	PoolErr      error // the Agent's InfraEnv could not be read
-	Paused       bool
-	Pollers      PollerStatus
-	Run          RemoveRun
-	RunErr       error
-	Uninstall    RemoveRun // the server's uninstall-server-from-hc run
-	UninstallErr error
-	OpenRemovals int
-	OpenErr      error
-	MaxOpen      int
-	RetryAfter   time.Duration
-	Now          time.Time
+	Agent         kube.Agent
+	NodePools     []kube.NodePool // every NodePool on the hub
+	NodePoolsErr  error
+	Machines      []kube.AgentMachine // every AgentMachine and AgentMachineTemplate on the hub
+	MachinesErr   error
+	PoolErr       error // the Agent's InfraEnv could not be read
+	Paused        bool
+	Pollers       PollerStatus
+	RejectedUntil time.Time // a rejected request is not repeated before this time
+	RejectedErr   error
+	Run           RemoveRun
+	RunErr        error
+	Uninstall     RemoveRun // the server's uninstall-server-from-hc run
+	UninstallErr  error
+	OpenRemovals  int
+	OpenErr       error
+	MaxOpen       int
+	RetryAfter    time.Duration
+	Now           time.Time
 }
 
 // RemoveDecision.Server is set only when the removal may be requested now.
@@ -90,7 +97,7 @@ type RemoveDecision struct {
 	Server string
 	State  string
 	Reason string
-	Object string // the NodePool that could still claim the Agent
+	Object string // the NodePool, AgentMachine or template that could still claim the Agent
 }
 
 // DecideRemove fails closed: anything unknown waits.
@@ -108,22 +115,29 @@ func DecideRemove(in RemoveInput) RemoveDecision {
 		return wait(RetireBlocked, WaitPoolUnknown)
 	case in.NodePoolsErr != nil:
 		return wait(RetireBlocked, WaitNodePools)
+	case in.MachinesErr != nil:
+		return wait(RetireBlocked, WaitMachines)
 	}
-	nodePool, err := Unguarded(a, in.NodePools)
-	if err != nil {
-		return wait(RetireBlocked, WaitNodePools)
-	}
-	if nodePool != "" {
+	if claimer, err := Unguarded(a, in.NodePools, in.Machines); claimer != "" {
 		d := wait(RetireBlocked, WaitUnguarded)
-		d.Object = nodePool
+		if err != nil {
+			d.Reason = WaitSelector
+		}
+		d.Object = claimer
 		return d
+	}
+	if in.Paused {
+		return wait(RetirePaused, WaitPaused)
 	}
 	p := in.Pollers
 	if p.Err != nil || p.Remove == 0 || p.Activity == 0 || p.Segment == 0 {
 		return wait(RetireBlocked, WaitNoWorkers)
 	}
-	if in.Paused {
-		return wait(RetirePaused, WaitPaused)
+	if in.RejectedErr != nil {
+		return wait(RetireBlocked, WaitRejectedBad)
+	}
+	if in.Now.Before(in.RejectedUntil) {
+		return wait(RetireBlocked, WaitRejected)
 	}
 	if in.RunErr != nil || in.UninstallErr != nil {
 		return wait(RetireWaiting, WaitDescribe)
@@ -150,20 +164,35 @@ func DecideRemove(in RemoveInput) RemoveDecision {
 	return RemoveDecision{Server: a.ServerName(), State: RetireRemoving}
 }
 
-// Unguarded names the first Agent-platform NodePool whose selector still matches the Agent: CAPI could claim it there.
-func Unguarded(a kube.Agent, nodePools []kube.NodePool) (string, error) {
+// Unguarded names the first selector that still matches the Agent: an Agent-platform NodePool, a template that new
+// AgentMachines are cloned from, or an AgentMachine still looking for an Agent. CAPI picks with the AgentMachine's own
+// copy of the selector, which HyperShift and the MachineSet can leave behind the NodePool.
+func Unguarded(a kube.Agent, nodePools []kube.NodePool, machines []kube.AgentMachine) (string, error) {
 	set := labels.Set(a.Labels)
 	for _, np := range nodePools {
 		if np.PlatformType != "Agent" {
 			continue
 		}
-		s, err := np.Selector.LabelSelector()
-		if err != nil {
-			return "", fmt.Errorf("NodePool %s/%s selector: %w", np.Namespace, np.Name, err)
+		ref := "NodePool " + np.Namespace + "/" + np.Name
+		if matched, err := matches(np.Selector, set, ref); matched || err != nil {
+			return ref, err
 		}
-		if s.Matches(set) {
-			return np.Namespace + "/" + np.Name, nil
+	}
+	for _, m := range machines {
+		if m.HasAgent || m.Deleting {
+			continue
+		}
+		if matched, err := matches(m.Selector, set, m.Ref()); matched || err != nil {
+			return m.Ref(), err
 		}
 	}
 	return "", nil
+}
+
+func matches(selector kube.Selector, set labels.Set, ref string) (bool, error) {
+	s, err := selector.LabelSelector()
+	if err != nil {
+		return false, fmt.Errorf("%s selector: %w", ref, err)
+	}
+	return s.Matches(set), nil
 }

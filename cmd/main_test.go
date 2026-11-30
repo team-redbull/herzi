@@ -71,7 +71,7 @@ func TestManagerSafetyOptions(t *testing.T) {
 	require.NotNil(t, opts.GracefulShutdownTimeout)
 	require.Zero(t, *opts.GracefulShutdownTimeout)
 	require.True(t, opts.Client.Cache.Unstructured)
-	require.Len(t, opts.Cache.ByObject, 3)
+	require.Len(t, opts.Cache.ByObject, 5)
 }
 func TestInitialConfigFatal(t *testing.T) {
 	require.Equal(t, 1, run([]string{"--config", filepath.Join(t.TempDir(), "missing.yaml")}))

@@ -202,7 +202,7 @@ func removeURLBeside(install string) string {
 	if err != nil || u.Host == "" {
 		return ""
 	}
-	dir := "/" + strings.TrimPrefix(u.Path, "/")
+	dir := "/" + strings.Trim(u.Path, "/")
 	u.Path = dir[:strings.LastIndex(dir, "/")+1] + ids.RemoveWorkflow
 	u.RawPath, u.RawQuery, u.Fragment, u.User = "", "", "", nil
 	return u.String()

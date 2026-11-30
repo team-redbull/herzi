@@ -12,6 +12,7 @@ import (
 	"github.com/team-redbull/herzi/internal/pipeline"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -36,9 +37,17 @@ type retireEntry struct {
 type Retirer struct {
 	RetireOptions
 	pool     *Reconciler
-	removing sync.Mutex // one cap check and removal request at a time across workers
+	removing sync.Mutex // one cap check and removal request at a time across workers; guards open
+	open     openCount
 	mu       sync.Mutex
 	entries  map[string]retireEntry
+}
+
+// openCount is the hub's open removals, counted at most once per interval and raised by every request sent since.
+type openCount struct {
+	n     int
+	at    time.Time
+	known bool
 }
 
 func (r *Reconciler) NewRetirer(o RetireOptions) (*Retirer, error) {
@@ -52,6 +61,7 @@ func (r *Reconciler) NewRetirer(o RetireOptions) (*Retirer, error) {
 }
 
 // +kubebuilder:rbac:groups=agent-install.openshift.io,resources=agents,verbs=patch
+// +kubebuilder:rbac:groups=capi-provider.agent-install.openshift.io,resources=agentmachines;agentmachinetemplates,verbs=get;list;watch
 
 func (t *Retirer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	cfg := t.pool.snapshot()
@@ -83,9 +93,14 @@ func (t *Retirer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result,
 		t.forget(req.Name, now)
 		return ctrl.Result{}, nil
 	}
-	in := t.observe(ctx, cfg, a, now)
+	in := t.observe(ctx, cfg, u, a, now)
 	d := pipeline.DecideRemove(in)
-	if d.Server != "" {
+	switch {
+	case d.Server == "":
+	case cfg.ForPool(a.InfraEnvName()).DryRunRemove:
+		// Dry run never counts open removals or reads the API server: the cap and the recheck guard only a real request.
+		d = pipeline.RemoveDecision{State: pipeline.RetireDryRun, Reason: pipeline.WaitDryRun, Server: d.Server}
+	default:
 		d = t.remove(ctx, cfg, req.NamespacedName, in, now)
 	}
 	if d.State == "" {
@@ -97,8 +112,7 @@ func (t *Retirer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result,
 }
 
 func (t *Retirer) label(ctx context.Context, key types.NamespacedName, a kube.Agent) error {
-	patch := map[string]any{"metadata": map[string]any{"labels": map[string]any{kube.LabelClaimed: kube.ClaimedValue}}}
-	err := t.pool.mergePatch(ctx, kube.AgentGVK, key, patch)
+	err := t.pool.mergePatch(ctx, kube.AgentGVK, key, metadataPatch("labels", kube.LabelClaimed, kube.ClaimedValue))
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -112,8 +126,14 @@ func (t *Retirer) label(ctx context.Context, key types.NamespacedName, a kube.Ag
 	return nil
 }
 
-func (t *Retirer) observe(ctx context.Context, cfg config.Config, a kube.Agent, now time.Time) pipeline.RemoveInput {
+func metadataPatch(field, key, value string) map[string]any {
+	return map[string]any{"metadata": map[string]any{field: map[string]any{key: value}}}
+}
+
+func (t *Retirer) observe(ctx context.Context, cfg config.Config, u *unstructured.Unstructured, a kube.Agent,
+	now time.Time) pipeline.RemoveInput {
 	in := pipeline.RemoveInput{Agent: a, MaxOpen: cfg.MaxOpenRemovals, RetryAfter: cfg.RemoveRetryAfter, Now: now}
+	in.RejectedUntil, in.RejectedErr = t.rejectedUntil(u)
 	pool := a.InfraEnvName()
 	in.Paused = cfg.ForPool(pool).Paused
 	if pool != "" {
@@ -128,6 +148,7 @@ func (t *Retirer) observe(ctx context.Context, cfg config.Config, a kube.Agent, 
 		}
 	}
 	in.NodePools, in.NodePoolsErr = t.nodePools(ctx, now)
+	in.Machines, in.MachinesErr = t.machines(ctx)
 	in.Pollers = t.pool.cachedPollers(ctx, now)
 	if server := a.ServerName(); server != "" {
 		in.Run, in.RunErr = t.Runs.Describe(ctx, server)
@@ -159,15 +180,52 @@ func (t *Retirer) nodePools(ctx context.Context, now time.Time) ([]kube.NodePool
 	return nodePools, errors.Join(problems...)
 }
 
+// machines fails on any unreadable AgentMachine or template: CAPI picks with their selectors, not the NodePool's.
+func (t *Retirer) machines(ctx context.Context) ([]kube.AgentMachine, error) {
+	var machines []kube.AgentMachine
+	var problems []error
+	for _, gvk := range []schema.GroupVersionKind{kube.AgentMachineGVK, kube.AgentMachineTemplateGVK} {
+		list, err := listObjects(ctx, t.pool.Client, gvk)
+		if err != nil {
+			return nil, err
+		}
+		for i := range list.Items {
+			m, err := kube.ParseAgentMachine(&list.Items[i])
+			if err != nil {
+				problems = append(problems, fmt.Errorf("%s %s/%s: %w", gvk.Kind, list.Items[i].GetNamespace(), list.Items[i].GetName(), err))
+				continue
+			}
+			machines = append(machines, m)
+		}
+	}
+	return machines, errors.Join(problems...)
+}
+
+// rejectedUntil is the later of the Agent's stored rejection time and the one kept in memory if storing it failed.
+func (t *Retirer) rejectedUntil(u *unstructured.Unstructured) (time.Time, error) {
+	t.mu.Lock()
+	until := t.entries[u.GetName()].rejectedUntil
+	t.mu.Unlock()
+	raw := u.GetAnnotations()[kube.AnnotationRemoveRejectedUntil]
+	if raw == "" {
+		return until, nil
+	}
+	stored, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return until, fmt.Errorf("annotation %s: %w", kube.AnnotationRemoveRejectedUntil, err)
+	}
+	if stored.After(until) {
+		until = stored
+	}
+	return until, nil
+}
+
 // remove re-decides under the hub-wide lock with the open-removal count and an uncached read of the Agent.
 func (t *Retirer) remove(ctx context.Context, cfg config.Config, key types.NamespacedName,
 	in pipeline.RemoveInput, now time.Time) pipeline.RemoveDecision {
 	t.removing.Lock()
 	defer t.removing.Unlock()
-	if now.Before(t.rejectedUntil(key.Name)) {
-		return pipeline.RemoveDecision{State: pipeline.RetireBlocked, Reason: pipeline.WaitRejected}
-	}
-	in.OpenRemovals, in.OpenErr = t.openRemovals(ctx, cfg)
+	in.OpenRemovals, in.OpenErr = t.openRemovals(ctx, cfg, now)
 	d := pipeline.DecideRemove(in)
 	if d.Server == "" {
 		return d
@@ -186,6 +244,7 @@ func (t *Retirer) remove(ctx context.Context, cfg config.Config, key types.Names
 		return recheck
 	}
 	in.Agent = fresh
+	in.RejectedUntil, in.RejectedErr = t.rejectedUntil(u)
 	if again := pipeline.DecideRemove(in); again.Server != d.Server {
 		if again.Server == "" {
 			return again
@@ -193,7 +252,6 @@ func (t *Retirer) remove(ctx context.Context, cfg config.Config, key types.Names
 		return recheck
 	}
 	if cfg.ForPool(fresh.InfraEnvName()).DryRunRemove {
-		t.pool.Metrics.Removal("dry_run")
 		return pipeline.RemoveDecision{State: pipeline.RetireDryRun, Reason: pipeline.WaitDryRun, Server: d.Server}
 	}
 	res, err := t.Remover.Remove(ctx, pipeline.RemoveRequest{Agent: key.Name, Server: d.Server})
@@ -201,15 +259,33 @@ func (t *Retirer) remove(ctx context.Context, cfg config.Config, key types.Names
 	result := t.logRemoval(ctx, fresh, d.Server, res, err)
 	t.pool.Metrics.Removal(result)
 	if result == outcomeReject {
-		t.setRejectedUntil(key.Name, now.Add(cfg.RemoveRetryAfter))
+		t.reject(ctx, key, now.Add(cfg.RemoveRetryAfter))
 		return pipeline.RemoveDecision{State: pipeline.RetireBlocked, Reason: pipeline.WaitRejected, Server: d.Server}
 	}
+	t.open.n++ // started, already running or maybe started: count it until the next recount
 	return pipeline.RemoveDecision{State: pipeline.RetireRemoving, Reason: pipeline.WaitRunning, Server: d.Server}
 }
 
-// openRemovals counts Running remove runs among released claimed Agents; runs whose Agent is already gone
-// are not counted.
-func (t *Retirer) openRemovals(ctx context.Context, cfg config.Config) (int, error) {
+// reject stores the backoff on the Agent so a restart does not repeat the request; memory covers a failed write.
+func (t *Retirer) reject(ctx context.Context, key types.NamespacedName, until time.Time) {
+	t.mu.Lock()
+	e := t.entries[key.Name]
+	e.rejectedUntil = until
+	t.entries[key.Name] = e
+	t.mu.Unlock()
+	patch := metadataPatch("annotations", kube.AnnotationRemoveRejectedUntil, until.UTC().Format(time.RFC3339))
+	if err := t.pool.mergePatch(ctx, kube.AgentGVK, key, patch); err != nil && !apierrors.IsNotFound(err) {
+		log.FromContext(ctx).Error(errors.New(summarize(err.Error())),
+			"Failed to store the removal backoff on the Agent; it holds until herzi restarts", "agent", key.Name)
+	}
+}
+
+// openRemovals counts Running remove runs of released claimed Agents, including Agents the run is deleting.
+// Runs whose Agent is already gone are not counted. It recounts at most once per interval; the caller holds removing.
+func (t *Retirer) openRemovals(ctx context.Context, cfg config.Config, now time.Time) (int, error) {
+	if t.open.known && now.Sub(t.open.at) < cfg.Interval {
+		return t.open.n, nil
+	}
 	list, err := listObjects(ctx, t.pool.Client, kube.AgentGVK, client.InNamespace(cfg.AgentNamespace))
 	if err != nil {
 		return 0, err
@@ -217,7 +293,7 @@ func (t *Retirer) openRemovals(ctx context.Context, cfg config.Config) (int, err
 	open := 0
 	for i := range list.Items {
 		a, err := kube.ParseAgent(&list.Items[i])
-		if err != nil || pipeline.Retirement(a) != pipeline.RetireCandidate || a.ServerName() == "" {
+		if err != nil || a.Bound || !a.WasClaimed() || a.ServerName() == "" {
 			continue
 		}
 		run, err := t.Runs.Describe(ctx, a.ServerName())
@@ -228,6 +304,7 @@ func (t *Retirer) openRemovals(ctx context.Context, cfg config.Config) (int, err
 			open++
 		}
 	}
+	t.open = openCount{n: open, at: now, known: true}
 	return open, nil
 }
 
@@ -263,9 +340,12 @@ var retireMessages = map[string]string{
 	pipeline.WaitNoServer:    "A used server has no agent-install.openshift.io/bmh label, so its server name is unknown; remove it by hand",
 	pipeline.WaitPoolUnknown: "Cannot read the used server's InfraEnv; removal waits",
 	pipeline.WaitNodePools:   "Cannot read every NodePool, so herzi cannot prove none can claim this used server; removal waits",
-	pipeline.WaitUnguarded:   "A NodePool can still claim this used server: its selector lacks redbull.io/claimed DoesNotExist; removal waits",
+	pipeline.WaitMachines:    "Cannot read every AgentMachine and AgentMachineTemplate, so herzi cannot prove none can claim this used server; removal waits",
+	pipeline.WaitUnguarded:   "A NodePool, AgentMachineTemplate or waiting AgentMachine can still claim this used server: its selector lacks redbull.io/claimed DoesNotExist; removal waits",
+	pipeline.WaitSelector:    "A NodePool, AgentMachineTemplate or AgentMachine has an invalid agent selector, so it could claim anything; removal waits",
 	pipeline.WaitNoWorkers:   "No worker polls the remove workflow, activity or segment queue; removal waits",
 	pipeline.WaitRejected:    "The remove request was rejected by the API; retrying after removeRetryAfter",
+	pipeline.WaitRejectedBad: "The Agent's herzi.redbull.io/remove-rejected-until annotation is not an RFC 3339 time; removal waits until it is fixed or removed",
 }
 
 // record logs a retiring Agent when its state or reason changes, and every statusInterval otherwise.
@@ -276,6 +356,9 @@ func (t *Retirer) record(ctx context.Context, a kube.Agent, d pipeline.RemoveDec
 		e.since = now
 	}
 	due := !seen || e.state != d.State || e.reason != d.Reason || e.object != d.Object || now.Sub(e.logged) >= statusInterval
+	if d.State == pipeline.RetireDryRun && (!seen || e.state != pipeline.RetireDryRun) {
+		t.pool.Metrics.Removal("dry_run") // once per Agent entering dry run, not per evaluation
+	}
 	e.state, e.reason, e.object = d.State, d.Reason, d.Object
 	if due {
 		e.logged = now
@@ -288,7 +371,7 @@ func (t *Retirer) record(ctx context.Context, a kube.Agent, d pipeline.RemoveDec
 	}
 	fields := []any{"agent", a.Name, keyPool, a.InfraEnvName(), "server", a.ServerName(), "state", d.State, "reason", d.Reason}
 	if d.Object != "" {
-		fields = append(fields, "nodePool", d.Object)
+		fields = append(fields, "object", d.Object)
 	}
 	logger := log.FromContext(ctx)
 	switch d.State {
@@ -329,18 +412,4 @@ func (t *Retirer) publishLocked(now time.Time) {
 		}
 	}
 	t.pool.Metrics.RetiringAgents(counts, oldest)
-}
-
-func (t *Retirer) rejectedUntil(agent string) time.Time {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.entries[agent].rejectedUntil
-}
-
-func (t *Retirer) setRejectedUntil(agent string, until time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	e := t.entries[agent]
-	e.rejectedUntil = until
-	t.entries[agent] = e
 }

@@ -328,7 +328,7 @@ preceding `herzi_pool_` prefix (for example `_assigned` means `herzi_pool_assign
 | `herzi_retiring_agents` | gauge | state (`blocked`,`paused`,`dry_run`,`waiting`,`removing`) | released claimed Agents not yet removed, hub-wide |
 | `herzi_oldest_retiring_seconds` | gauge | — | age of the oldest `waiting` or `removing` Agent |
 | `herzi_agents_labelled_total` / `herzi_label_errors_total` | counter | — | claimed labels written / failed |
-| `herzi_removals_total` | counter | result (`started`,`already_running`,`ambiguous`,`rejected`,`dry_run`) | remove-server-from-mce requests |
+| `herzi_removals_total` | counter | result (`started`,`already_running`,`ambiguous`,`rejected`,`dry_run`) | remove-server-from-mce requests; `dry_run` counts Agents entering dry run |
 | `herzi_warnings_total` | counter | kind | hub-scoped findings (stray Agent, unattributable NodePool, pool override matching no InfraEnv, ...) |
 | `herzi_config_valid` | gauge 0/1 | — | last config update accepted |
 | `herzi_last_successful_reconcile_timestamp_seconds` | gauge | pool | liveness of a pool |

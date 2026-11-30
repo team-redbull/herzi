@@ -25,6 +25,10 @@ func CacheOptions(agentNamespace string) cache.Options {
 		kube.NewUnstructured(kube.InfraEnvGVK): {Namespaces: map[string]cache.Config{agentNamespace: {}}, Transform: kube.PartialTransform()},
 		kube.NewUnstructured(kube.AgentGVK):    {Namespaces: map[string]cache.Config{agentNamespace: {}}, Transform: kube.PartialTransform()},
 		kube.NewUnstructured(kube.NodePoolGVK): {Namespaces: map[string]cache.Config{cache.AllNamespaces: {}}, Transform: kube.PartialTransform()},
+		kube.NewUnstructured(kube.AgentMachineGVK): {Namespaces: map[string]cache.Config{cache.AllNamespaces: {}},
+			Transform: kube.PartialTransform()},
+		kube.NewUnstructured(kube.AgentMachineTemplateGVK): {Namespaces: map[string]cache.Config{cache.AllNamespaces: {}},
+			Transform: kube.PartialTransform()},
 	}}
 }
 func (r *Reconciler) request(pool string) []reconcile.Request {
