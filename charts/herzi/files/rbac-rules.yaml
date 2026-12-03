@@ -3,18 +3,20 @@
   - agent-install.openshift.io
   resources:
   - agents
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - agent-install.openshift.io
-  resources:
   - infraenvs
   verbs:
   - get
   - list
   - patch
+  - watch
+- apiGroups:
+  - capi-provider.agent-install.openshift.io
+  resources:
+  - agentmachines
+  - agentmachinetemplates
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - hypershift.openshift.io

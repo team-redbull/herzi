@@ -19,6 +19,10 @@ import (
 
 const (
 	keyQueue       = "queue"
+	keyPool        = "pool"
+	keyTook        = "took"
+	outcomeStarted = "started"
+	outcomeReject  = "rejected"
 	errorReminder  = 5 * time.Minute
 	statusInterval = 10 * time.Minute
 	detailLimit    = 600
@@ -70,7 +74,7 @@ func describeBlock(reason string, hub config.HubConfig) blockLog {
 		d.msg, d.hub = "No worker is polling the Temporal segment queue; ordering is blocked", true
 		d.fields = []any{keyQueue, hub.SegmentQueue}
 	case "selector":
-		d.msg = "A NodePool selector must be only the InfraEnv label; ordering is blocked"
+		d.msg = "A NodePool selector must be only the InfraEnv label, optionally with the claimed exclusion; ordering is blocked"
 	case "replicas":
 		d.msg = "A NodePool has no replicas (autoscaling?); ordering is blocked"
 	case "config_invalid":

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/yaml"
 )
 
@@ -80,7 +81,9 @@ func TestFixtures(t *testing.T) {
 			}
 			switch n.Name {
 			case "replicas":
-				if n.Replicas == nil || *n.Replicas != 4 || n.AutoScaling || n.PlatformType != "Agent" || !n.Selector.HasExpressions || n.Selector.MatchLabels[LabelInfraEnv] != "pool-a" {
+				if n.Replicas == nil || *n.Replicas != 4 || n.AutoScaling || n.PlatformType != "Agent" ||
+					!reflect.DeepEqual(n.Selector.Expressions, []Requirement{{Key: "extra", Operator: "Exists"}}) ||
+					n.Selector.MatchLabels[LabelInfraEnv] != "pool-a" {
 					t.Fatal(n)
 				}
 			case "deleting":
@@ -147,6 +150,9 @@ func TestMalformedFields(t *testing.T) {
 		{"status.conditions", []any{map[string]any{"status": false}}, 0}, {"status.conditions", []any{map[string]any{"lastTransitionTime": "invalid"}}, 0},
 		{"spec.replicas", int64(-10), 1}, {"spec.replicas", int64(math.MinInt32), 1}, {"spec.replicas", "4", 1}, {"spec.replicas", 1.5, 1}, {"spec.replicas", int64(math.MaxInt32) + 1, 1}, {"spec.replicas", float64(math.MaxInt32) + 1, 1}, {"spec.replicas", math.NaN(), 1},
 		{"spec.autoScaling", true, 1}, {"spec.platform.type", true, 1}, {"spec.platform.agent.agentLabelSelector.matchLabels", false, 1}, {"spec.platform.agent.agentLabelSelector.matchExpressions", false, 1}, {"spec.pausedUntil", true, 1},
+		{"spec.platform.agent.agentLabelSelector.matchExpressions", []any{false}, 1},
+		{"spec.platform.agent.agentLabelSelector.matchExpressions", []any{map[string]any{"key": true}}, 1},
+		{"spec.platform.agent.agentLabelSelector.matchExpressions", []any{map[string]any{"values": []any{1.0}}}, 1},
 	}
 	for i, tc := range cases {
 		t.Run(fmt.Sprintf("%d/%s", i, tc.path), func(t *testing.T) {
@@ -210,6 +216,82 @@ func TestParserBoundaries(t *testing.T) {
 		}
 	}
 }
+func TestSelectorMatchesAsCAPIDoes(t *testing.T) {
+	exclusion := Requirement{Key: LabelClaimed, Operator: "DoesNotExist"}
+	require := func(ok bool, what string) {
+		t.Helper()
+		if !ok {
+			t.Fatal(what)
+		}
+	}
+	require(exclusion.IsClaimedExclusion(), "the exclusion")
+	for _, r := range []Requirement{{Key: LabelClaimed, Operator: "Exists"}, {Key: "other", Operator: "DoesNotExist"},
+		{Key: LabelClaimed, Operator: "DoesNotExist", Values: []string{"true"}}} {
+		require(!r.IsClaimedExclusion(), r.Key+" "+r.Operator)
+	}
+	fresh := labels.Set{LabelInfraEnv: "a"}
+	used := labels.Set{LabelInfraEnv: "a", LabelClaimed: ClaimedValue}
+	for _, tc := range []struct {
+		name        string
+		selector    Selector
+		fresh, used bool
+	}{
+		{"empty selects everything", Selector{}, true, true},
+		{"infraenv only", Selector{MatchLabels: map[string]string{LabelInfraEnv: "a"}}, true, true},
+		{"with the exclusion", Selector{MatchLabels: map[string]string{LabelInfraEnv: "a"}, Expressions: []Requirement{exclusion}}, true, false},
+		{"other pool", Selector{MatchLabels: map[string]string{LabelInfraEnv: "b"}}, false, false},
+	} {
+		s, err := tc.selector.LabelSelector()
+		require(err == nil, tc.name+": "+fmt.Sprint(err))
+		require(s.Matches(fresh) == tc.fresh && s.Matches(used) == tc.used, tc.name)
+	}
+	_, err := Selector{Expressions: []Requirement{{Key: "k", Operator: "In"}}}.LabelSelector()
+	require(err != nil, "an In requirement without values is invalid")
+	a := Agent{Labels: map[string]string{LabelClaimed: "", LabelAgentMachineRef: "", LabelBMH: "srv-1"}}
+	require(a.WasClaimed() && a.HeldByMachine() && a.ServerName() == "srv-1", "agent label helpers")
+	require(!(Agent{}).WasClaimed() && !(Agent{}).HeldByMachine() && (Agent{}).ServerName() == "", "empty agent")
+}
+
+func TestParseAgentMachine(t *testing.T) {
+	selector := map[string]any{"matchLabels": map[string]any{LabelInfraEnv: "a"},
+		"matchExpressions": []any{map[string]any{"key": LabelClaimed, "operator": "DoesNotExist"}}}
+	want := Selector{MatchLabels: map[string]string{LabelInfraEnv: "a"}, Expressions: []Requirement{{Key: LabelClaimed, Operator: "DoesNotExist"}}}
+
+	machine := NewUnstructured(AgentMachineGVK)
+	machine.SetNamespace("hcp")
+	machine.SetName("m-1")
+	machine.Object["spec"] = map[string]any{"agentLabelSelector": selector}
+	m, err := ParseAgentMachine(machine)
+	if err != nil || m.HasAgent || m.Deleting || m.Ref() != "AgentMachine hcp/m-1" || !reflect.DeepEqual(m.Selector, want) {
+		t.Fatal(m, err)
+	}
+	machine.Object["status"] = map[string]any{"agentRef": map[string]any{"name": "a-1", "namespace": "inventory"}}
+	if m, err = ParseAgentMachine(machine); err != nil || !m.HasAgent {
+		t.Fatal(m, err)
+	}
+
+	template := NewUnstructured(AgentMachineTemplateGVK)
+	template.SetName("np-abc")
+	template.Object["spec"] = map[string]any{"template": map[string]any{"spec": map[string]any{"agentLabelSelector": selector}}}
+	if m, err = ParseAgentMachine(template); err != nil || m.Kind != "AgentMachineTemplate" || !reflect.DeepEqual(m.Selector, want) {
+		t.Fatal(m, err)
+	}
+
+	bare := NewUnstructured(AgentMachineTemplateGVK)
+	if m, err = ParseAgentMachine(bare); err != nil || m.Selector.MatchLabels != nil || m.Selector.Expressions != nil {
+		t.Fatal("a missing selector stays empty, which matches every Agent", m, err)
+	}
+	for _, u := range []*unstructured.Unstructured{nil, NewUnstructured(AgentGVK)} {
+		if _, err = ParseAgentMachine(u); err == nil {
+			t.Fatal("must fail")
+		}
+	}
+	machine.Object["spec"] = map[string]any{"agentLabelSelector": map[string]any{"matchExpressions": []any{false}}}
+	if _, err = ParseAgentMachine(machine); err == nil || !strings.Contains(err.Error(), "spec.agentLabelSelector.matchExpressions[0]") {
+		t.Fatal(err)
+	}
+}
+
 func TestTransform(t *testing.T) {
 	transform := PartialTransform()
 	for _, file := range []string{"agents", "nodepools", "infraenvs"} {

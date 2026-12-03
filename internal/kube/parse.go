@@ -101,6 +101,31 @@ func (r *reader) reference(path ...string) bool {
 	return name != ""
 }
 func (r *reader) deleting() bool { return !r.timestamp("metadata", "deletionTimestamp").IsZero() }
+func (r *reader) selector(path ...string) Selector {
+	at := func(more ...string) []string { return append(append([]string{}, path...), more...) }
+	s := Selector{MatchLabels: r.stringMap(at("matchLabels")...)}
+	for i, raw := range r.slice(at("matchExpressions")...) {
+		where := []string{fmt.Sprintf("%s.matchExpressions[%d]", strings.Join(path, "."), i)}
+		m, ok := raw.(map[string]any)
+		if !ok {
+			r.fail(where, fmt.Errorf("must be an object"))
+			continue
+		}
+		e := &reader{object: m}
+		req := Requirement{Key: e.str("key"), Operator: e.str("operator")}
+		for _, value := range e.slice("values") {
+			v, ok := value.(string)
+			if !ok {
+				e.fail([]string{"values"}, fmt.Errorf("must be strings"))
+				continue
+			}
+			req.Values = append(req.Values, v)
+		}
+		r.fail(where, e.err)
+		s.Expressions = append(s.Expressions, req)
+	}
+	return s
+}
 
 func ParseInfraEnv(u *unstructured.Unstructured) (InfraEnv, error) {
 	r := newReader(u)
@@ -141,11 +166,27 @@ func ParseNodePool(u *unstructured.Unstructured, now time.Time) (NodePool, error
 		}
 	}
 	v.AutoScaling = r.objectAt("spec", "autoScaling") != nil
-	v.Selector.MatchLabels = r.stringMap("spec", "platform", "agent", "agentLabelSelector", "matchLabels")
-	v.Selector.HasExpressions = len(r.slice("spec", "platform", "agent", "agentLabelSelector", "matchExpressions")) > 0
+	v.Selector = r.selector("spec", "platform", "agent", "agentLabelSelector")
 	paused := r.str("spec", "pausedUntil")
 	until, err := time.Parse(time.RFC3339, paused)
 	v.Paused = paused == "true" || (err == nil && until.After(now))
+	return v, r.err
+}
+
+// ParseAgentMachine reads an AgentMachine (spec.agentLabelSelector) or an AgentMachineTemplate
+// (spec.template.spec.agentLabelSelector). A missing selector stays empty and so matches every Agent.
+func ParseAgentMachine(u *unstructured.Unstructured) (AgentMachine, error) {
+	r := newReader(u)
+	v := AgentMachine{Kind: r.str("kind"), Name: r.str("metadata", "name"), Namespace: r.str("metadata", "namespace"), Deleting: r.deleting()}
+	switch v.Kind {
+	case AgentMachineGVK.Kind:
+		v.Selector = r.selector("spec", "agentLabelSelector")
+		v.HasAgent = r.reference("status", "agentRef")
+	case AgentMachineTemplateGVK.Kind:
+		v.Selector = r.selector("spec", "template", "spec", "agentLabelSelector")
+	default:
+		r.fail([]string{"kind"}, fmt.Errorf("must be AgentMachine or AgentMachineTemplate, got %q", v.Kind))
+	}
 	return v, r.err
 }
 

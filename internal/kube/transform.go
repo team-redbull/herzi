@@ -20,7 +20,7 @@ func PartialTransform() cache.TransformFunc {
 			return obj, nil
 		}
 		gvk := u.GroupVersionKind()
-		if gvk != AgentGVK && gvk != NodePoolGVK && gvk != InfraEnvGVK {
+		if gvk != AgentGVK && gvk != NodePoolGVK && gvk != InfraEnvGVK && gvk != AgentMachineGVK && gvk != AgentMachineTemplateGVK {
 			return obj, nil
 		}
 		unstructured.RemoveNestedField(u.Object, "metadata", "managedFields")
