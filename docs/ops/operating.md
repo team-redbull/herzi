@@ -72,7 +72,7 @@ an immutable release tag for upgrades. If the project already exists, skip
 `oc new-project`. The binary build uses the Dockerfile's default version metadata
 unless build arguments are configured separately.
 
-Air-gapped clusters must mirror both Dockerfile base images: `golang:1.27.3` and
+Air-gapped clusters must mirror both Dockerfile base images: `golang:1.27.4` and
 `gcr.io/distroless/static:nonroot`. Configure the build's registry mirror access
 before starting it; the builder also needs a reachable Go module source/cache.
 
